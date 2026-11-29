@@ -362,67 +362,179 @@
     return record;
   }
 
-  async function markSkuConflict(local, server) {
-    const message = 'Conflicto de SKU "' + server.sku + '": el servidor ya tiene otro producto con ese código. '
-      + 'Revisalo manualmente antes de sincronizar.';
+  function skuValue(product) {
+    if (!product || product.sku === null || product.sku === undefined || product.sku === '') return null;
+    return String(product.sku);
+  }
+
+  function isIndexError(error) {
+    if (!error) return false;
+    if (error.name === 'ConstraintError' || error.name === 'DataError') return true;
+    return /constraint|índice|indice|unique/i.test(String(error.message || ''));
+  }
+
+  // Solo una colisión positiva con el índice by_sku permite marcar el fallback.
+  function isSkuCollisionError(error) {
+    return !!error && error.name === 'ConstraintError'
+      && /by_sku|sku/i.test(String(error.message || ''));
+  }
+
+  function findServerIdMatch(all, server, excludedLocalId) {
+    if (!server || server.id === null || server.id === undefined) return null;
+    return (all || []).filter(function (product) {
+      return product && product.localId !== excludedLocalId
+        && product.serverId !== null && product.serverId !== undefined
+        && String(product.serverId) === String(server.id);
+    })[0] || null;
+  }
+
+  function findSkuConflicts(all, server, resolvedLocalId) {
+    const sku = skuValue(server);
+    if (sku === null) return [];
+    return (all || []).filter(function (product) {
+      if (!product || product.localId === resolvedLocalId || skuValue(product) !== sku) return false;
+      // Un registro con el MISMO serverId es el mismo producto, no una ambigüedad por SKU.
+      return !(product.serverId !== null && product.serverId !== undefined
+        && String(product.serverId) === String(server.id));
+    });
+  }
+
+  async function markSkuConflict(local, server, message) {
+    const text = message || 'Conflicto de SKU "' + server.sku + '": otro producto local ya usa ese código. '
+      + 'Se conservaron los datos y no se fusionaron productos; revisalo manualmente antes de sincronizar.';
     const mutations = await IDB.getMutationsByLocalId(local.localId);
     for (let i = 0; i < mutations.length; i++) {
       if (mutations[i].status === STATUS_DONE || mutations[i].status === STATUS_ERROR) continue;
       await IDB.updateMutation(mutations[i].id, {
         status: STATUS_ERROR,
-        lastError: message,
+        lastError: text,
         updatedAt: nowIso()
       });
     }
     const marked = Object.assign({}, local, {
       syncStatus: STATUS_ERROR,
-      lastError: message,
+      lastError: text,
       updatedAt: nowIso()
     });
-    await IDB.putProduct(marked);
+    let persisted = true;
+    try {
+      await IDB.putProduct(marked);
+    } catch (error) {
+      if (!isIndexError(error)) throw error;
+      persisted = false;
+      // No silenciamos el ConstraintError: conservamos los datos ya leídos.
+      console.warn('[AnimeStock] No se pudo marcar el conflicto en IndexedDB:', error);
+    }
     emitChange('product:sku-conflict', {
       localId: local.localId,
       serverId: server.id,
-      sku: server.sku
+      sku: server.sku,
+      persisted: persisted,
+      lastError: text
     });
-    return IDB.getProduct(local.localId);
+    if (!persisted) return marked;
+    try {
+      return (await IDB.getProduct(local.localId)) || marked;
+    } catch (error) {
+      return marked;
+    }
+  }
+
+  async function putServerRecord(record, server, fallback) {
+    try {
+      await IDB.putProduct(record);
+      return await IDB.getProduct(record.localId);
+    } catch (error) {
+      if (!isIndexError(error)) throw error;
+      // Releemos para distinguir colisiones por serverId de colisiones por SKU.
+      const all = await IDB.getAllProducts();
+      const serverMatch = findServerIdMatch(all, server, record.localId);
+      if (serverMatch) {
+        // El servidor es autoritativo: conservamos su fila y su serverId.
+        const resolved = mergeServerResponse(Object.assign({}, serverMatch), server);
+        resolved.localId = serverMatch.localId;
+        resolved.serverId = server.id;
+        resolved.syncStatus = STATUS_SYNCED;
+        resolved.lastError = 'El servidor ya tenía este identificador; se conservó la fila del servidor.';
+        try {
+          await IDB.putProduct(resolved);
+        } catch (saveError) {
+          console.warn('[AnimeStock] No se pudo guardar la fila autoritativa del servidor:', saveError);
+        }
+        emitChange('product:sku-conflict', {
+          localId: serverMatch.localId,
+          serverId: server.id,
+          sku: server.sku,
+          reason: 'server-id-conflict'
+        });
+        return (await IDB.getProduct(serverMatch.localId)) || resolved;
+      }
+
+      // Solo es conflicto de SKU si otro localId usa realmente ese código.
+      const conflicts = findSkuConflicts(all, server, record.localId);
+      if (conflicts.length) {
+        for (let i = 0; i < conflicts.length; i++) {
+          await markSkuConflict(conflicts[i], server);
+        }
+        return null;
+      }
+      if (fallback && isSkuCollisionError(error)) {
+        await markSkuConflict(
+          fallback,
+          server,
+          'No se pudo guardar la respuesta del servidor por un conflicto de índice local; '
+          + 'se conservaron los datos y requiere revisión manual.'
+        );
+        return null;
+      }
+      // Error no clasificado: propagamos sin tocar la fila legítima; cacheServerPage lo loguea.
+      throw error;
+    }
   }
 
   async function cacheServerProduct(server) {
     if (!server || server.id === null || server.id === undefined) return null;
 
-    const existing = await IDB.getProductByServerId(server.id);
+    // Una sola lectura permite detectar SKU duplicados en cualquier registro local.
+    const all = await IDB.getAllProducts();
+    let existing = await IDB.getProductByServerId(server.id);
+    if (!existing) {
+      // La búsqueda por índice puede no ver una fila recién escrita en otra pestaña.
+      existing = findServerIdMatch(all, server, null);
+    }
     if (existing) {
+      const conflicts = findSkuConflicts(all, server, existing.localId);
+      if (conflicts.length) {
+        for (let i = 0; i < conflicts.length; i++) {
+          await markSkuConflict(conflicts[i], server);
+        }
+        return null;
+      }
       // Nunca pisar cambios locales pendientes o con error.
       if (isPending(existing)) return existing;
       const merged = mergeServerResponse(Object.assign({}, existing), server);
       merged.localId = existing.localId;
       merged.syncStatus = STATUS_SYNCED;
       merged.lastError = null;
-      await IDB.putProduct(merged);
-      return await IDB.getProduct(existing.localId);
+      return await putServerRecord(merged, server, existing);
     }
 
-    // Un SKU repetido en un registro local sin serverId es ambiguo: no es seguro
+    // Un SKU repetido en cualquier registro local es ambiguo: no es seguro
     // asumir que son el mismo producto. Conservamos el registro local, marcamos
     // el conflicto y NO cacheamos la fila del servidor.
-    if (server.sku) {
-      const all = await IDB.getAllProducts();
-      const conflict = all.filter(function (product) {
-        return !product.serverId && product.sku && product.sku === server.sku;
-      })[0];
-      if (conflict) {
-        await markSkuConflict(conflict, server);
-        return null;
+    const conflicts = findSkuConflicts(all, server, null);
+    if (conflicts.length) {
+      for (let i = 0; i < conflicts.length; i++) {
+        await markSkuConflict(conflicts[i], server);
       }
+      return null;
     }
 
     const record = emptyRecord(IDB.generateLocalId());
     mergeServerResponse(record, server);
     record.syncStatus = STATUS_SYNCED;
     record.lastError = null;
-    await IDB.putProduct(record);
-    return await IDB.getProduct(record.localId);
+    return await putServerRecord(record, server, null);
   }
 
   async function cacheServerPage(content) {

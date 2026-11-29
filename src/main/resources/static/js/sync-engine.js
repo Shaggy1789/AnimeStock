@@ -232,8 +232,8 @@
     return IDB.claimMutation(mutation.idempotencyKey);
   }
 
-  async function queueFollowUpUpdate(product) {
-    const payload = Products.recordToServerPayload(product);
+  async function queueFollowUpUpdate(product, payloadOverride) {
+    const payload = payloadOverride || Products.recordToServerPayload(product);
     const mutations = await IDB.getMutationsByLocalId(product.localId);
     const pending = mutations.filter(function (mutation) {
       return mutation.operation === 'update' && mutation.status !== STATUS_DONE;
@@ -248,16 +248,30 @@
         lastError: null,
         updatedAt: nowIso()
       });
-      return;
+      return pending.id;
     }
 
-    await IDB.upsertMutation({
-      entity: 'product',
-      operation: 'update',
-      localId: product.localId,
-      idempotencyKey: 'product-update-' + product.localId + '-' + Date.now(),
-      payload: payload
-    });
+    // Una clave repetida puede devolver una mutacion 'done' existente (M4):
+    // probamos con una clave nueva para no perder el follow-up.
+    for (let intento = 0; intento < 3; intento++) {
+      const idempotencyKey = 'product-update-' + product.localId + '-' + Date.now()
+        + (intento ? '-' + intento : '');
+      const id = await IDB.upsertMutation({
+        entity: 'product',
+        operation: 'update',
+        localId: product.localId,
+        idempotencyKey: idempotencyKey,
+        payload: payload
+      });
+      const saved = await IDB.getMutationByIdempotencyKey(idempotencyKey);
+      if (saved && saved.id === id && saved.status === STATUS_DONE) {
+        // El UPDATE ya fue aplicado: no duplicamos la cola si el payload coincide.
+        if (JSON.stringify(saved.payload || {}) === JSON.stringify(payload)) return null;
+        continue;
+      }
+      return id;
+    }
+    return null;
   }
 
   async function completeSuccess(mutation, server, snapshot) {
@@ -288,15 +302,78 @@
       if (server.id !== undefined && server.id !== null) currentProduct.serverId = server.id;
       currentProduct.syncStatus = PRODUCT_PENDING;
       currentProduct.lastError = null;
-      await IDB.putProduct(currentProduct);
-      await queueFollowUpUpdate(currentProduct);
-      return;
+      try {
+        await IDB.putProduct(currentProduct);
+        return await queueFollowUpUpdate(currentProduct);
+      } catch (error) {
+        // Conservamos el payload final para intentar el follow-up antes de cerrar.
+        error.followUpPayload = Products.recordToServerPayload(currentProduct);
+        throw error;
+      }
     }
 
     Products.mergeServerResponse(currentProduct, server);
     currentProduct.syncStatus = PRODUCT_SYNCED;
     currentProduct.lastError = null;
     await IDB.putProduct(currentProduct);
+    return null;
+  }
+
+  async function completeLocalConflict(mutation, server, failure) {
+    const product = await IDB.getProduct(mutation.localId);
+    const current = await IDB.getMutationByIdempotencyKey(mutation.idempotencyKey) || mutation;
+    let followUpId = null;
+    let followUpNote = '';
+
+    // Si habia una edicion en vuelo, intentamos encolar su estado final antes de
+    // cerrar el conflicto; no volvemos a enviar la peticion ya confirmada.
+    if (failure && failure.followUpPayload && product) {
+      try {
+        followUpId = await queueFollowUpUpdate(product, failure.followUpPayload);
+      } catch (followError) {
+        followUpNote = ' No se pudo encolar el UPDATE de seguimiento con el estado local final.';
+        console.warn('[AnimeStock Sync] No se pudo encolar el UPDATE de seguimiento:', followError);
+      }
+    }
+
+    const message = 'El servidor confirmó el cambio, pero la copia local no se pudo guardar '
+      + 'por un conflicto de almacenamiento. Se conservaron los datos locales; no se reenvía '
+      + 'la petición ya aceptada y requiere revisión manual.' + followUpNote;
+
+    // El backend ya acepto la peticion: la mutacion queda cerrada, con el mismo
+    // lastError que el producto, y no se reintenta.
+    await IDB.updateMutation(current.id, {
+      status: STATUS_DONE,
+      lastError: message,
+      serverId: server && server.id !== undefined ? server.id : (product ? product.serverId : null),
+      syncedAt: nowIso(),
+      updatedAt: nowIso()
+    });
+
+    if (product) {
+      product.syncStatus = PRODUCT_ERROR;
+      product.lastError = message;
+      try {
+        await IDB.putProduct(product);
+      } catch (saveError) {
+        // El almacenamiento sigue bloqueando: no sobrescribimos los datos leídos.
+        console.warn('[AnimeStock Sync] No se pudo marcar el conflicto en el producto:', saveError);
+      }
+    }
+
+    state.lastError = message;
+    try {
+      global.dispatchEvent(new CustomEvent('animestock:products-changed', {
+        detail: {
+          reason: 'product:sku-conflict',
+          localId: mutation.localId,
+          serverId: server && server.id !== undefined ? server.id : null,
+          sku: server && server.sku !== undefined ? server.sku : (product ? product.sku : null),
+          message: message
+        }
+      }));
+    } catch (eventError) { /* entorno sin CustomEvent */ }
+    return followUpId;
   }
 
   async function completeFailure(mutation, error) {
@@ -345,7 +422,7 @@
     state.lastError = message;
   }
 
-  async function processMutation(mutation) {
+  async function processMutation(mutation, handled) {
     const claimed = await claimMutation(mutation);
     if (!claimed) return 'skipped';
 
@@ -378,7 +455,21 @@
 
       // Confirmacion real del backend antes de marcar nada como sincronizado.
       const server = await res.json();
-      await completeSuccess(claimed, server, snapshot);
+      let followUpId = null;
+      try {
+        followUpId = await completeSuccess(claimed, server, snapshot);
+      } catch (error) {
+        // Un fallo local de indice no puede volver reintentable una peticion
+        // que el servidor ya acepto (M1).
+        try {
+          followUpId = await completeLocalConflict(claimed, server, error);
+        } catch (conflictError) {
+          console.warn('[AnimeStock Sync] No se pudo registrar el conflicto local:', conflictError);
+        }
+      }
+      // Si el follow-up reactivo una mutacion ya vista en esta corrida, vuelve
+      // a quedar disponible para la siguiente vuelta (M4).
+      if (followUpId && handled) handled.delete(followUpId);
       return 'processed';
     } catch (error) {
       await completeFailure(claimed, error);
@@ -423,7 +514,7 @@
         })[0];
         if (!next) break;
         handled.add(next.id);
-        const result = await processMutation(next);
+        const result = await processMutation(next, handled);
         if (result === 'processed') processed++;
         if (result === 'failed') failed++;
       }

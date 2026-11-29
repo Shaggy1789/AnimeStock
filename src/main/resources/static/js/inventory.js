@@ -137,9 +137,12 @@
       case 'price_desc':
         return toNumber(b.price) - toNumber(a.price);
       case 'recent':
-        // Los productos pendientes tienen un UUID como id: ordenar por id daba NaN.
-        return (new Date(b.updatedAt || 0).getTime() - new Date(a.updatedAt || 0).getTime())
-          || (toNumber(b.id) - toNumber(a.id));
+        // Los productos pendientes tienen un UUID como id: comparar como numero daba NaN.
+        const diff = (new Date(b.updatedAt || 0).getTime() - new Date(a.updatedAt || 0).getTime());
+        if (diff !== 0) return diff;
+        const left = String(b.localId || b.id || '');
+        const right = String(a.localId || a.id || '');
+        return left < right ? -1 : (left > right ? 1 : 0);
       case 'name_asc':
       default:
         return String(a.name || '').localeCompare(String(b.name || ''), 'es');

@@ -135,8 +135,13 @@
         };
       });
 
+      let failure = null;
+      tx.addEventListener('error', function (event) {
+        const candidate = event.target && event.target.error;
+        if (candidate && !failure) failure = candidate;
+      });
       tx.oncomplete = () => resolve();
-      tx.onerror = () => reject(tx.error);
+      tx.onerror = () => reject(failure || tx.error || new Error('Transaction failed'));
     });
   }
 
@@ -145,8 +150,15 @@
     return init().then(database => {
       return new Promise((resolve, reject) => {
         const tx = database.transaction(storeNames, mode);
-        tx.onerror = () => reject(tx.error);
-        tx.onabort = () => reject(new Error('Transaction aborted'));
+        // En algunos navegadores tx.error es null cuando falla una solicitud
+        // individual; el error útil está en event.target.error.
+        let failure = null;
+        tx.addEventListener('error', function (event) {
+          const candidate = event.target && event.target.error;
+          if (candidate && !failure) failure = candidate;
+        });
+        tx.onerror = () => reject(failure || tx.error || new Error('Transaction failed'));
+        tx.onabort = () => reject(failure || tx.error || new Error('Transaction aborted'));
         try {
           const result = callback(tx);
           tx.oncomplete = () => resolve(result);

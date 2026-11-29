@@ -505,11 +505,12 @@ Estas son las decisiones y sus motivos:
 
 - **Paginación y filtros en el cliente.** `GET /api/products` **no acepta
   `offset`**: solo `query`, `category`, `inStockOnly` y `limit`, y siempre
-  devuelve la página 0. Por eso la vista trae el catálogo (tope defensivo de
-  1000) y aplica **búsqueda, filtro de categoría, filtro de stock, orden y
-  paginación en el navegador**. Cuando el backend soporte `offset`, alcanza con
-  mover esos filtros a la query (la capa de datos ya envía `query`, `category`,
-  `limit` y `offset` en `fetchProducts`).
+  devuelve la página 0. Con `includeLocal:true`, `fetchProducts` consulta la red
+  para refrescar la caché y pagina sobre **todos los registros locales** (no solo
+  la página recibida): no envía `offset` al backend y devuelve
+  `source: 'network'` cuando hubo respuesta del servidor. Por eso la vista aplica
+  **búsqueda, filtro de categoría, filtro de stock, orden y paginación en el
+  navegador** (tope defensivo de 1000 al refrescar el catálogo).
 - **Búsqueda por SKU.** El backend busca por nombre + anime (+ categoría), **no
   por SKU**. Como el filtrado es en el cliente, el buscador de la vista **sí**
   matchea nombre, anime, SKU y categoría. El `input` tiene *debounce* de 300 ms.
@@ -590,7 +591,7 @@ Para verificar que la app quedó **funcional de punta a punta**:
 | `Could not find or load main class` o error de toolchain | No tenés **JDK 27**. Instalalo y verificá `java -version`. |
 | La app no arranca y el log muestra un error de conexión a la base | La URL/usuario/clave de Neon son incorrectos o no hay Internet. Revisá `application.properties`. |
 | `Port 8080 was already in use` | Ya hay algo en el 8080. Usá `$env:PORT=9090; .\gradlew.bat bootRun` o cerrá el proceso anterior. |
-| Cambié el HTML/CSS/JS y no se ve el cambio | En desarrollo, corré `.\gradlew.bat processResources` y recargá. El service worker trabaja en **network-first**, así que igual ves los cambios al recargar; si quedó algo raro, subí `CACHE_VERSION` en `static/sw.js` (hoy `animestock-v4`) o desregistrá el SW en DevTools → *Application → Service Workers*. |
+| Cambié el HTML/CSS/JS y no se ve el cambio | En desarrollo, corré `.\gradlew.bat processResources` y recargá. El service worker trabaja en **network-first**, así que igual ves los cambios al recargar; si quedó algo raro, subí `CACHE_VERSION` en `static/sw.js` (hoy `animestock-v13`) o desregistrá el SW en DevTools → *Application → Service Workers*. |
 | El wrapper tarda la primera vez | Está descargando Gradle 9.7.1. Necesita Internet; después queda cacheado. |
 | `build` falla por los tests | Los tests levantan el contexto de Spring (y necesitan DB). Usá `.\gradlew.bat build -x test`. |
 | El frontend no llamó a la API (404) | Confirmá que estás entrando por `http://localhost:8080` (mismo origen) y no abriendo el `index.html` con doble clic. |
