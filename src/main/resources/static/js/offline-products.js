@@ -618,17 +618,71 @@
         }
       } catch (error) {
         if ((signal && signal.aborted) || (error && error.name === 'AbortError')) {
-          throw abortError();
+          // Timeout o red cortada: no esperamos mas, recuperamos desde IndexedDB.
+          networkError = error;
+        } else {
+          networkError = error;
         }
-        networkError = error;
       }
     }
 
-    // Otros modulos (Ventas, Proveedores) conservan el comportamiento anterior:
-    // si no hay red, reciben el error en lugar de datos locales parciales.
+    // Modulos que NO usan includeLocal (checkout, proveedores, etc.) conservan
+    // el comportamiento anterior: si no hay pagina del servidor, lanzan el error
+    // de red en lugar de devolver datos locales parciales.
     if (!includeLocal) {
       if (!serverPage) throw networkError || offlineError('No hay conexion con el servidor.');
       return Object.assign({}, serverPage, { source: 'network', offline: false });
+    }
+
+    // Si no hay pagina del servidor pero hay productos locales, los devolvemos
+    // inmediatamente (online con fallo, o offline). Asi checkout no se queda
+    // esperando al timeout ni recibe una lista vacia.
+    if (!serverPage) {
+      const records = await IDB.getAllProducts();
+      let rows = records.map(clientProduct);
+
+      const queryText = query === undefined || query === null
+        ? '' : String(query).trim().toLowerCase();
+      if (queryText) {
+        rows = rows.filter(function (product) {
+          const haystack = [product.name, product.anime, product.sku, product.category]
+            .map(function (value) { return String(value || '').toLowerCase(); })
+            .join(' ');
+          return haystack.indexOf(queryText) !== -1;
+        });
+      }
+      if (opts.category) {
+        rows = rows.filter(function (product) {
+          return String(product.category || '') === String(opts.category);
+        });
+      }
+      if (opts.inStockOnly) {
+        rows = rows.filter(function (product) { return toNumber(product.stock) > 0; });
+      }
+
+      rows.sort(function (a, b) {
+        const stockOrder = (toNumber(a.stock) > 0 ? -1 : 1) - (toNumber(b.stock) > 0 ? -1 : 1);
+        if (stockOrder !== 0) return stockOrder;
+        return String(a.name || '').localeCompare(String(b.name || ''), 'es');
+      });
+
+      const limit = opts.limit ? Math.max(1, Number(opts.limit)) : DEFAULT_LIMIT;
+      const offset = opts.offset ? Math.max(0, Number(opts.offset)) : 0;
+      const totalElements = rows.length;
+      const content = rows.slice(offset, offset + limit);
+
+      return {
+        content: content,
+        page: Math.floor(offset / limit),
+        size: limit,
+        totalElements: totalElements,
+        totalPages: Math.max(1, Math.ceil(totalElements / limit)),
+        from: null,
+        to: null,
+        source: 'cache',
+        offline: true,
+        networkError: networkError ? String(networkError.message || networkError) : null
+      };
     }
 
     // includeLocal:true (Inventario/exportacion) incluye tambien los registros

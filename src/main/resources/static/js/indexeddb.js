@@ -1,6 +1,6 @@
 /**
  * IndexedDB wrapper for AnimeStock Offline-First
- * Provides products, mutations, and meta stores with proper transaction handling.
+ * Provides products, mutations, meta and stats stores with proper transaction handling.
  * No external dependencies - uses native IndexedDB API.
  */
 
@@ -8,7 +8,8 @@
   'use strict';
 
   const DB_NAME = 'AnimeStockDB';
-  const DB_VERSION = 1;
+  // v2 agrega el store "stats". Los stores existentes no se recrean ni se borran.
+  const DB_VERSION = 2;
 
   // Store configurations
   const STORE_CONFIG = {
@@ -39,6 +40,15 @@
       keyPath: 'key',
       autoIncrement: false,
       indexes: []
+    },
+    stats: {
+      name: 'stats',
+      keyPath: 'key',
+      autoIncrement: false,
+      indexes: [
+        { name: 'by_type', keyPath: 'type' },
+        { name: 'by_updated_at', keyPath: 'updatedAt' }
+      ]
     }
   };
 
@@ -46,7 +56,8 @@
   const META_DEFAULTS = {
     lastSync: null,
     serverTimeOffset: 0,
-    syncInProgress: false
+    syncInProgress: false,
+    lastStatsSync: null
   };
 
   // Internal state
@@ -633,6 +644,89 @@
   }
 
   // ==========================================
+  // STATS STORE OPERATIONS (historico del dashboard)
+  // ==========================================
+
+  /**
+   * Guardar un snapshot de estadisticas (upsert por key).
+   * Solo debe llamarse con datos ya validados; no se envian al servidor.
+   * @param {Object} snapshot - { key, type, from, to, ... }
+   * @returns {Promise<string>} key del snapshot
+   */
+  function putStatsSnapshot(snapshot) {
+    if (!snapshot || !snapshot.key) {
+      return Promise.reject(new Error('Stats snapshot must have a key'));
+    }
+
+    const now = new Date().toISOString();
+    const record = {
+      ...snapshot,
+      updatedAt: now,
+      createdAt: snapshot.createdAt || now
+    };
+
+    return runTransaction([STORE_CONFIG.stats.name], 'readwrite', tx => {
+      const store = tx.objectStore(STORE_CONFIG.stats.name);
+      store.put(record);
+      return record.key;
+    }).then(key => {
+      emit('stats-upserted', { key });
+      return key;
+    });
+  }
+
+  /**
+   * Obtener un snapshot por key.
+   * @param {string} key
+   * @returns {Promise<Object|null>}
+   */
+  function getStatsSnapshot(key) {
+    return runTransaction([STORE_CONFIG.stats.name], 'readonly', tx => {
+      return new Promise((resolve, reject) => {
+        const store = tx.objectStore(STORE_CONFIG.stats.name);
+        const req = store.get(key);
+        req.onsuccess = () => resolve(req.result || null);
+        req.onerror = () => reject(req.error);
+      });
+    });
+  }
+
+  /**
+   * Obtener todos los snapshots, mas recientes primero.
+   * @returns {Promise<Array>}
+   */
+  function getAllStatsSnapshots() {
+    return runTransaction([STORE_CONFIG.stats.name], 'readonly', tx => {
+      return new Promise((resolve, reject) => {
+        const store = tx.objectStore(STORE_CONFIG.stats.name);
+        const req = store.getAll();
+        req.onsuccess = () => {
+          const results = req.result || [];
+          results.sort((a, b) => new Date(b.updatedAt) - new Date(a.updatedAt));
+          resolve(results);
+        };
+        req.onerror = () => reject(req.error);
+      });
+    });
+  }
+
+  /**
+   * Borrar un snapshot por key.
+   * @param {string} key
+   * @returns {Promise<boolean>}
+   */
+  function deleteStatsSnapshot(key) {
+    return runTransaction([STORE_CONFIG.stats.name], 'readwrite', tx => {
+      return new Promise((resolve, reject) => {
+        const store = tx.objectStore(STORE_CONFIG.stats.name);
+        const req = store.delete(key);
+        req.onsuccess = () => resolve(true);
+        req.onerror = () => reject(req.error);
+      });
+    });
+  }
+
+  // ==========================================
   // EVENT LISTENER HELPERS
   // ==========================================
 
@@ -702,6 +796,12 @@
     getMeta,
     setMeta,
 
+    // Stats historicas
+    putStatsSnapshot,
+    getStatsSnapshot,
+    getAllStatsSnapshots,
+    deleteStatsSnapshot,
+
     // Events
     on,
 
@@ -712,7 +812,8 @@
     STORES: {
       PRODUCTS: STORE_CONFIG.products.name,
       MUTATIONS: STORE_CONFIG.mutations.name,
-      META: STORE_CONFIG.meta.name
+      META: STORE_CONFIG.meta.name,
+      STATS: STORE_CONFIG.stats.name
     }
   };
 

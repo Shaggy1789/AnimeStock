@@ -48,9 +48,27 @@
     } catch (error) {
       console.error('[AnimeStock] No se pudo cargar el dashboard:', error);
       if (loading) {
-        loading.textContent = 'No se pudo cargar el panel. Revisá la conexión e intentá de nuevo.';
+        loading.textContent = navigator.onLine
+          ? 'No se pudo cargar el panel. Revisá la conexión e intentá de nuevo.'
+          : 'Sin conexión: el resumen general necesita internet. Revisá las estadísticas históricas guardadas más abajo.';
       }
     }
+  }
+
+  function setupOfflineBanner() {
+    if (document.getElementById('offlineBanner')) return;
+
+    const banner = document.createElement('div');
+    banner.id = 'offlineBanner';
+    banner.className = 'offline-banner';
+    banner.setAttribute('role', 'status');
+    banner.setAttribute('aria-live', 'polite');
+    banner.textContent = 'Sin conexión: las secciones que dependen de internet no se actualizarán.';
+    banner.hidden = navigator.onLine !== false;
+    document.body.appendChild(banner);
+
+    window.addEventListener('online', function () { banner.hidden = true; });
+    window.addEventListener('offline', function () { banner.hidden = false; });
   }
 
   
@@ -84,6 +102,8 @@
 
   
   function init() {
+    setupOfflineBanner();
+
     if (menuToggle) menuToggle.addEventListener('click', toggleSidebar);
     if (scrim) scrim.addEventListener('click', closeSidebar);
 

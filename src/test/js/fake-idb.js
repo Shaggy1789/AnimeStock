@@ -64,6 +64,12 @@ class FakeObjectStore {
   _map() { return this.db.tables.get(this.name); }
   _all() { return Array.from(this._map().values()); }
   _enqueue(fn) { return this.tx._enqueue(fn); }
+  get indexNames() {
+    const meta = this.db.meta.get(this.name);
+    return {
+      contains: function (indexName) { return meta.indexes.has(indexName); }
+    };
+  }
   _indexError(text) {
     const e = new Error(text);
     e.name = 'ConstraintError';
@@ -289,9 +295,13 @@ class FakeIndexedDB {
     queueMicrotask(function () {
       let db = self.databases.get(name);
       let upgraded = false;
+      const requestedVersion = version || 1;
       if (!db) {
-        db = new FakeDatabase(name, version || 1);
+        db = new FakeDatabase(name, requestedVersion);
         self.databases.set(name, db);
+        upgraded = true;
+      } else if (requestedVersion > db.version) {
+        db.version = requestedVersion;
         upgraded = true;
       }
       if (upgraded) {

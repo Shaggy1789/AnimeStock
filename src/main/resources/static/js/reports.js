@@ -31,13 +31,22 @@
     const now=new Date(); const f=$('#reportsFrom'), t=$('#reportsTo');
     if(f && !f.value) f.value = dateToISO(startOfMonth(now));
     if(t && !t.value) t.value = dateToISO(now);
-    state.from=f.value; state.to=t.value;
+    state.from = (f && f.value) ? f.value : dateToISO(startOfMonth(now));
+    state.to = (t && t.value) ? t.value : dateToISO(now);
   }
 
   async function load(){
     setStatus('Cargando reportes...', true);
     try{ state.data = await Data.fetchReports({from:state.from,to:state.to}); renderAll(); setStatus('',false); state.loaded=true; }
-    catch(e){ console.error(e); setStatus('No se pudieron cargar los reportes.',false); }
+    catch(e){
+      console.error(e);
+      setStatus(
+        navigator.onLine
+          ? 'No se pudieron cargar los reportes.'
+          : 'Sin conexión: los reportes necesitan internet para actualizarse.',
+        false
+      );
+    }
   }
 
   function renderKpis(k){

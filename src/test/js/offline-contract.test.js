@@ -3,6 +3,8 @@
 const { test } = require('node:test');
 const assert = require('node:assert/strict');
 const { createEnvironment } = require('./harness');
+const { FakeIndexedDB } = require('./fake-idb');
+const StatsCalc = require('../../main/resources/static/js/dashboard-stats.js');
 
 const flush = () => new Promise(function (resolve) { setImmediate(resolve); });
 
@@ -412,4 +414,251 @@ test('B3: fallback local sin offset devuelve pagina 0 y datos desde el inicio', 
   assert.equal(page.totalElements, 3);
   assert.equal(page.content.length, 3);
   assert.ok(page.content.every(function (p) { return p.id && !String(p.id).includes('NaN'); }));
+});
+
+test('Ventas: fetchProducts offline con includeLocal devuelve productos locales rapido', async function () {
+  const env = await createEnvironment({ online: false });
+  await env.IDB.putProduct({
+    localId: 'loc1', sku: 'LOC-1', name: 'Producto local',
+    price: 100, stock: 5, syncStatus: 'synced'
+  });
+
+  const t0 = Date.now();
+  const page = await env.Products.fetchProducts('', { includeLocal: true });
+  const ms = Date.now() - t0;
+
+  assert.equal(page.source, 'cache');
+  assert.equal(page.offline, true);
+  assert.equal(page.totalElements, 1);
+  assert.equal(page.content.length, 1);
+  assert.equal(page.content[0].name, 'Producto local');
+  assert.ok(ms < 5000, 'debe devolver productos locales sin esperar al timeout de red (' + ms + ' ms)');
+});
+
+test('Ventas: fetchProducts con timeout de red y includeLocal recupera desde IndexedDB', async function () {
+  const env = await createEnvironment({ online: true });
+  await env.IDB.putProduct({
+    localId: 'loc2', sku: 'LOC-2', name: 'OtroProducto',
+    price: 50, stock: 2, syncStatus: 'synced'
+  });
+
+  // Simular que el backend falla (timeout / red cortada): el handler rechaza de
+  // inmediato, igual que haría el AbortController al agotarse NETWORK_TIMEOUT.
+  env.fetchCtl.setHandler(async function () {
+    const err = new Error('The operation timed out.');
+    err.name = 'AbortError';
+    throw err;
+  });
+
+  const t0 = Date.now();
+  const page = await env.Products.fetchProducts('Otro', { includeLocal: true });
+  const ms = Date.now() - t0;
+
+  assert.equal(page.source, 'cache');
+  assert.equal(page.offline, true);
+  assert.equal(page.totalElements, 1);
+  assert.equal(page.content[0].name, 'OtroProducto');
+  assert.ok(page.networkError, 'debe exponer el error de red');
+  assert.ok(ms < 5000, 'no debe esperar al timeout completo (' + ms + ' ms)');
+});
+
+test('Ventas: fetchProducts sin includeLocal sigue lanzando error cuando falla la red', async function () {
+  const env = await createEnvironment({ online: true });
+  env.fetchCtl.setHandler(async function () {
+    throw new Error('TipoError: fallo de red');
+  });
+
+  let threw = false;
+  try {
+    await env.Products.fetchProducts('', { includeLocal: false });
+  } catch (error) {
+    threw = true;
+  }
+  assert.equal(threw, true, 'modulos sin includeLocal deben recibir el error de red');
+});
+
+test('Ventas: fetchProducts online con respuesta valida conserva carga normal', async function () {
+  const env = await createEnvironment({ online: true });
+  await env.IDB.putProduct({
+    localId: 'loc3', sku: 'LOC-3', name: 'Solo local',
+    price: 10, stock: 1, syncStatus: 'synced'
+  });
+  env.fetchCtl.setHandler(async function () {
+    return new FakeResponse(JSON.stringify({
+      content: [{ id: 1, sku: 'SVR-1', name: 'Servidor', price: 200, stock: 9 }],
+      totalElements: 1
+    }), { status: 200 });
+  });
+
+  const page = await env.Products.fetchProducts('', { includeLocal: true });
+  assert.equal(page.source, 'network');
+  assert.equal(page.offline, false);
+  assert.equal(page.networkError, null);
+  assert.equal(page.content.length, 1);
+  // includeLocal:true devuelve el contenido de IndexedDB (mantiene el comportamiento original).
+  assert.equal(page.content[0].name, 'Solo local');
+});
+
+test('Ventas: productos pendientes de sincronizacion se conservan en el fallback local', async function () {
+  const env = await createEnvironment({ online: false });
+  await env.IDB.putProduct({
+    localId: 'pend1', sku: 'PEND-1', name: 'Pendiente',
+    price: 5, stock: 1, syncStatus: 'pending', lastError: null
+  });
+  await env.IDB.upsertMutation({
+    entity: 'product', operation: 'update', localId: 'pend1',
+    idempotencyKey: 'product-update-pend1-1', payload: { stock: 2 }
+  });
+
+  const page = await env.Products.fetchProducts('Pendiente', { includeLocal: true });
+  assert.equal(page.totalElements, 1);
+  assert.equal(page.content[0].syncStatus, 'pending');
+  assert.equal(page.content[0].name, 'Pendiente');
+});
+
+test('Stats: mes incluye el ultimo dia y excluye PENDIENTE/ANULADO', function () {
+  const period = StatsCalc.buildPeriod({ mode: 'month', year: 2026, month: 2 });
+  assert.equal(period.from, '2026-02-01T00:00:00');
+  assert.equal(period.to, '2026-02-28T23:59:59');
+
+  const stats = StatsCalc.buildStats({
+    kpis: { revenue: 300, profit: 120, avgTicket: 150 },
+    sales: [
+      { id: 1, status: 'PAGADO', total: 100, soldAt: '2026-02-01T10:00:00' },
+      { id: 2, status: 'ENVIADO', total: 200, soldAt: '2026-02-28T23:59:59' },
+      { id: 3, status: 'PENDIENTE', total: 50, soldAt: '2026-02-10T10:00:00' },
+      { id: 4, status: 'ANULADO', total: 70, soldAt: '2026-02-11T10:00:00' }
+    ]
+  }, period);
+
+  assert.equal(stats.complete, true);
+  assert.equal(stats.revenue, 300);
+  assert.equal(stats.salesCount, 2);
+  assert.equal(stats.avgTicket, 150);
+  assert.equal(stats.series.length, 28, 'febrero 2026 tiene 28 dias');
+  assert.equal(stats.series[0].value, 100);
+  assert.equal(stats.series[27].value, 200, 'la venta de las 23:59:59 del ultimo dia debe contar');
+});
+
+test('Stats: rango de fechas usa fin de dia y detecta duplicados', function () {
+  const period = StatsCalc.buildPeriod({ mode: 'range', from: '2026-01-01', to: '2026-01-31' });
+  assert.equal(period.from, '2026-01-01T00:00:00');
+  assert.equal(period.to, '2026-01-31T23:59:59');
+  assert.equal(period.bucket, 'day');
+
+  const stats = StatsCalc.buildStats({
+    kpis: { revenue: 100, profit: 10, avgTicket: 50 },
+    sales: [
+      { id: 9, status: 'PAGADO', total: 100, soldAt: '2026-01-31T20:00:00' },
+      { id: 9, status: 'PAGADO', total: 100, soldAt: '2026-01-31T20:00:00' }
+    ]
+  }, period);
+
+  assert.equal(stats.revenue, 100, 'la venta duplicada no debe sumarse dos veces');
+  assert.equal(stats.salesCount, 1);
+  assert.equal(stats.complete, false);
+  assert.match(stats.issues.join(' '), /duplicadas/);
+});
+
+test('Stats: si kpis.revenue no coincide con sales[], no se marca como completo', function () {
+  const period = StatsCalc.buildPeriod({ mode: 'year', year: 2026 });
+  const stats = StatsCalc.buildStats({
+    kpis: { revenue: 999, profit: 0, avgTicket: 0 },
+    sales: [
+      { id: 1, status: 'PAGADO', total: 100, soldAt: '2026-05-01T10:00:00' }
+    ]
+  }, period);
+
+  assert.equal(stats.complete, false);
+  assert.match(stats.issues.join(' '), /no coincide con kpis.revenue/);
+  const snapshot = StatsCalc.toSnapshot(period, stats);
+  assert.equal(snapshot.complete, false);
+});
+
+test('IDB v2: stats guarda, lista y borra sin tocar productos', async function () {
+  const env = await createEnvironment();
+  assert.equal(env.IDB.STORES.STATS, 'stats');
+
+  await env.IDB.putProduct({
+    localId: 'keep', sku: 'KEEP', serverId: 77, name: 'Producto',
+    price: 1, stock: 1, syncStatus: 'synced'
+  });
+
+  await env.IDB.putStatsSnapshot({
+    key: 'year-2026', type: 'year', label: 'Año 2026',
+    revenue: 300, salesCount: 2, avgTicket: 150,
+    series: [{ label: 'Ene', value: 300 }], complete: true, issues: []
+  });
+  env.clock.advance(1000);
+  await env.IDB.putStatsSnapshot({
+    key: 'month-2026-11', type: 'month', label: 'Noviembre 2026',
+    revenue: 100, salesCount: 1, avgTicket: 100,
+    series: [{ label: '1', value: 100 }], complete: true, issues: []
+  });
+
+  const stored = await env.IDB.getStatsSnapshot('year-2026');
+  assert.equal(stored.revenue, 300);
+  assert.ok(stored.updatedAt, 'debe guardar updatedAt');
+
+  const all = await env.IDB.getAllStatsSnapshots();
+  assert.equal(all.length, 2);
+  assert.equal(all[0].key, 'month-2026-11', 'ordena por updatedAt descendente');
+
+  assert.equal(await env.IDB.deleteStatsSnapshot('year-2026'), true);
+  assert.equal(await env.IDB.getStatsSnapshot('year-2026'), null);
+  assert.equal((await env.IDB.getAllStatsSnapshots()).length, 1);
+
+  const product = await env.IDB.getProduct('keep');
+  assert.equal(product.name, 'Producto', 'el producto debe conservarse');
+  assert.equal(product.serverId, 77);
+});
+
+test('IDB v2: actualiza una base v1 conservando products/mutations/meta', async function () {
+  const fake = new FakeIndexedDB();
+
+  await new Promise(function (resolve, reject) {
+    const req = fake.open('AnimeStockDB', 1);
+    req.onupgradeneeded = function (event) {
+      const db = event.target.result;
+      const products = db.createObjectStore('products', { keyPath: 'localId' });
+      products.createIndex('by_server_id', 'serverId', { unique: true });
+      products.createIndex('by_sku', 'sku', { unique: true });
+      products.createIndex('by_status', 'syncStatus');
+      products.createIndex('by_updated_at', 'updatedAt');
+
+      const mutations = db.createObjectStore('mutations', { keyPath: 'id', autoIncrement: true });
+      mutations.createIndex('by_entity_op', ['entity', 'operation']);
+      mutations.createIndex('by_status', 'status');
+      mutations.createIndex('by_local_id', 'localId');
+      mutations.createIndex('by_idempotency_key', 'idempotencyKey', { unique: true });
+
+      db.createObjectStore('meta', { keyPath: 'key' });
+    };
+    req.onsuccess = function () { resolve(req.result); };
+    req.onerror = function () { reject(req.error); };
+  }).then(function (db) {
+    return new Promise(function (resolve, reject) {
+      const tx = db.transaction(['products', 'meta'], 'readwrite');
+      tx.objectStore('products').put({
+        localId: 'legacy', sku: 'LEGACY', serverId: 5, name: 'Viejo',
+        price: 1, stock: 1, syncStatus: 'synced', updatedAt: '2025-01-01T00:00:00.000Z'
+      });
+      tx.objectStore('meta').put({ key: 'lastSync', value: '2025-01-01T00:00:00.000Z' });
+      tx.oncomplete = function () { resolve(); };
+      tx.onerror = function () { reject(tx.error); };
+    });
+  });
+
+  const env = await createEnvironment({ indexedDB: fake });
+
+  const product = await env.IDB.getProduct('legacy');
+  assert.ok(product, 'el producto de v1 debe seguir existiendo');
+  assert.equal(product.name, 'Viejo');
+  assert.equal(await env.IDB.getMeta('lastSync'), '2025-01-01T00:00:00.000Z');
+
+  await env.IDB.putStatsSnapshot({
+    key: 'year-2026', type: 'year', revenue: 1, salesCount: 1,
+    avgTicket: 1, series: [], complete: true, issues: []
+  });
+  assert.equal((await env.IDB.getStatsSnapshot('year-2026')).revenue, 1);
 });

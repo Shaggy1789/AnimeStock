@@ -77,6 +77,59 @@
           </article>
 
         </div>
+
+        <article class="card stats-card" id="statsSection" aria-labelledby="statsTitle">
+          <header class="card__head">
+            <h4 class="card__title" id="statsTitle">Estadísticas históricas</h4>
+            <p class="card__subtitle" id="statsSubtitle">Consultá ventas por año, mes o rango. Se guardan para usar sin conexión.</p>
+          </header>
+
+          <div class="filters-bar" id="statsFilters">
+            <label class="field">
+              <span class="field__label">Período</span>
+              <select class="select" id="statsMode">
+                <option value="year">Año</option>
+                <option value="month">Mes</option>
+                <option value="range">Rango de fechas</option>
+              </select>
+            </label>
+
+            <label class="field" id="statsYearField">
+              <span class="field__label">Año</span>
+              <input class="input" id="statsYear" type="number" min="1900" max="2200" step="1"
+                inputmode="numeric" placeholder="2026">
+            </label>
+
+            <label class="field" id="statsMonthField" hidden>
+              <span class="field__label">Mes</span>
+              <select class="select" id="statsMonth"></select>
+            </label>
+
+            <label class="field" id="statsFromField" hidden>
+              <span class="field__label">Desde</span>
+              <input class="input" id="statsFrom" type="date">
+            </label>
+
+            <label class="field" id="statsToField" hidden>
+              <span class="field__label">Hasta</span>
+              <input class="input" id="statsTo" type="date">
+            </label>
+
+            <button class="btn btn--primary" type="button" id="statsQuery">Consultar</button>
+          </div>
+
+          <p class="panel-status" id="statsStatus" role="status" aria-live="polite" hidden></p>
+
+          <div class="mini-kpi-grid" id="statsKpis" role="list"
+            aria-label="Resumen del período consultado" hidden></div>
+
+          <div class="chart-wrap" id="statsChart" hidden></div>
+
+          <div class="empty empty--sm" id="statsEmpty" hidden>
+            <h4 class="empty__title">Sin datos guardados para este período</h4>
+            <p class="empty__text">Conectate y usá “Consultar” para descargar y guardar las estadísticas.</p>
+          </div>
+        </article>
       </section>
 
     </main>
@@ -89,6 +142,7 @@
   <th:block th:replace="~{fragments/layout :: scripts}"></th:block>
   <script src="/js/charts.js"></script>
   <script src="/js/dashboard.js"></script>
+  <script src="/js/dashboard-stats.js"></script>
   <p id="mensaje">Cargando...</p>
   <script>
     fetch("mensaje.txt")

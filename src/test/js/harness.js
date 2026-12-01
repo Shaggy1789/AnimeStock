@@ -167,7 +167,7 @@ async function createEnvironment(options) {
   };
 
   const sandbox = {
-    indexedDB: new FakeIndexedDB(),
+    indexedDB: opts.indexedDB || new FakeIndexedDB(),
     document: documentStub,
     navigator: { onLine: opts.online !== false },
     CustomEvent: FakeCustomEvent,
@@ -182,6 +182,7 @@ async function createEnvironment(options) {
     fetch: fetchCtl.fetch,
     AbortController: AbortController,
     URL: URL,
+    URLSearchParams: URLSearchParams,
     Response: FakeResponse,
     crypto: { randomUUID: uuid },
     console: logBundle.logger
@@ -218,17 +219,28 @@ function createSwEnvironment(options) {
     skipWaiting: function () { return Promise.resolve(); },
     clients: { claim: function () { return Promise.resolve(); } }
   };
+  function cacheKey(request) {
+    const raw = request && request.url !== undefined ? request.url : request;
+    try {
+      return new URL(String(raw), origin).href;
+    } catch (error) {
+      return String(raw);
+    }
+  }
   const cacheMap = new Map();
   const cache = {
+    add: async function (request) {
+      cacheMap.set(cacheKey(request), new FakeResponse('cached', { status: 200 }));
+    },
     addAll: async function () {},
-    put: async function (request, response) { cacheMap.set(request.url || request, response); },
-    match: async function (request) { return cacheMap.get(request.url || request); }
+    put: async function (request, response) { cacheMap.set(cacheKey(request), response); },
+    match: async function (request) { return cacheMap.get(cacheKey(request)); }
   };
   const caches = {
     open: async function () { return cache; },
     keys: async function () { return ['animestock-v13']; },
     delete: async function () { return true; },
-    match: async function (request) { return cacheMap.get(request.url || request); }
+    match: async function (request) { return cacheMap.get(cacheKey(request)); }
   };
   const fetchCtl = makeFetch();
   const logBundle = makeLogger();
@@ -260,6 +272,22 @@ function createSwEnvironment(options) {
       };
       (handlers.fetch || []).forEach(function (fn) { fn(event); });
       return promise;
+    },
+    triggerInstall: function () {
+      const waits = [];
+      const event = {
+        waitUntil: function (p) { waits.push(p); }
+      };
+      (handlers.install || []).forEach(function (fn) { fn(event); });
+      return Promise.all(waits);
+    },
+    triggerActivate: function () {
+      const waits = [];
+      const event = {
+        waitUntil: function (p) { waits.push(p); }
+      };
+      (handlers.activate || []).forEach(function (fn) { fn(event); });
+      return Promise.all(waits);
     }
   };
 }
