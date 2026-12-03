@@ -516,6 +516,36 @@ test('Ventas: productos pendientes de sincronizacion se conservan en el fallback
   assert.equal(page.content[0].name, 'Pendiente');
 });
 
+test('Inventario: se elimina un producto no sincronizado con sus mutaciones pendientes', async function () {
+  const env = await createEnvironment({ online: false });
+
+  await env.IDB.putProduct({
+    localId: 'borr1', sku: 'BORR-1', name: 'Borrador',
+    price: 10, stock: 1, syncStatus: 'pending', serverId: null
+  });
+  await env.IDB.upsertMutation({
+    entity: 'product', operation: 'create', localId: 'borr1',
+    idempotencyKey: 'product-create-borr1', payload: { sku: 'BORR-1', nombre: 'Borrador' }
+  });
+
+  const res = await env.Products.deleteProduct('borr1');
+
+  assert.equal(res.deleted, true, 'se confirma el borrado');
+  assert.equal(res.localOnly, true, 'se resuelve solo en local, sin llamada al servidor');
+
+  const saved = await env.IDB.getProduct('borr1');
+  assert.ok(!saved, 'el producto deja de existir en IndexedDB');
+
+  const mutations = await env.IDB.getMutationsByLocalId('borr1');
+  assert.equal(mutations.length, 0, 'las mutaciones pendientes se eliminan para no re-crear el producto');
+
+  const deleteCalls = (env.fetchCtl.calls || []).filter(function (call) {
+    return String(call.url || call).indexOf('/api/products/') >= 0
+      && String(call.method || (call.options && call.options.method) || '').toUpperCase() === 'DELETE';
+  });
+  assert.equal(deleteCalls.length, 0, 'no se llama al servidor para un producto no sincronizado');
+});
+
 test('Stats: mes incluye el ultimo dia y excluye PENDIENTE/ANULADO', function () {
   const period = StatsCalc.buildPeriod({ mode: 'month', year: 2026, month: 2 });
   assert.equal(period.from, '2026-02-01T00:00:00');

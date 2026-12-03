@@ -552,7 +552,7 @@
     try {
       const result = await Sync.retryAll();
       if (!result || result.retryable === 0) {
-        toast('No hay operaciones seguras para reintentar. Las creaciones requieren revisión manual (Fase 3).', 'info');
+        toast('No hay operaciones seguras para reintentar. Las creaciones requieren revisión manual.', 'info');
       } else {
         toast('Reintentando operaciones seguras…', 'info');
       }
@@ -1006,7 +1006,7 @@
     const hasServerId = product.serverId !== null && product.serverId !== undefined;
 
     if ((state.imageFile || state.imageRemoved) && !hasServerId) {
-      toast('La imagen no se sincroniza en esta fase: el producto quedó guardado sin imagen.', 'info');
+      toast('La imagen no se sincroniza todavía: el producto quedó guardado sin imagen.', 'info');
       return;
     }
     if (!hasServerId) return;
@@ -1047,21 +1047,22 @@
 
   
   async function handleDelete(product) {
-    if (!product || product.serverId === null || product.serverId === undefined) {
-      toast('Este producto todavía no se sincronizó. No se puede eliminar sin conexión.', 'info');
-      return;
-    }
+    if (!product) return;
 
+    const isLocalOnly = product.serverId === null || product.serverId === undefined;
     const confirmed = await confirmDialog({
       title: 'Eliminar producto',
-      message: 'Se eliminará "' + (product.name || 'el producto') + '" del inventario. '
-        + 'Esta acción no se puede deshacer.',
+      message: isLocalOnly
+        ? 'Se eliminará "' + (product.name || 'el producto') + '" de este dispositivo. '
+          + 'No estaba sincronizado, así que solo se borra aquí. Esta acción no se puede deshacer.'
+        : 'Se eliminará "' + (product.name || 'el producto') + '" del inventario. '
+          + 'Esta acción no se puede deshacer.',
       confirmText: 'Eliminar'
     });
     if (!confirmed) return;
 
     try {
-      await Data.deleteProduct(product.serverId);
+      await Data.deleteProduct(isLocalOnly ? product.localId : product.serverId);
       toast('Producto eliminado', 'success');
       await load();
     } catch (error) {

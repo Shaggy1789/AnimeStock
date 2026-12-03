@@ -190,7 +190,7 @@
 
       if (mutation.operation === 'create') {
         const message = 'La creación quedó en estado incierto: la aplicación se cerró durante el envío. '
-          + 'No se reintenta para evitar duplicados; requiere revisión manual (Fase 3).';
+          + 'No se reintenta para evitar duplicados; requiere revisión manual.';
         await IDB.updateMutation(mutation.id, {
           status: STATUS_ERROR,
           retryCount: (mutation.retryCount || 0) + 1,

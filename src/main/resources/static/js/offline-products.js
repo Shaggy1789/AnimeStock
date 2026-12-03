@@ -898,11 +898,17 @@
   async function deleteProduct(productId) {
     const record = await resolveRecord(productId);
 
+    // Producto nunca sincronizado: no existe en el servidor, se elimina solo
+    // en local junto con sus mutaciones pendientes (para que la cola de
+    // sincronizacion no lo vuelva a crear y quede un duplicado).
     if (record && (record.serverId === null || record.serverId === undefined)) {
-      throw dataError(
-        'No se puede eliminar un producto que todavia no se sincronizo. Esta accion requiere conexion.',
-        'DELETE_OFFLINE_NO_SOPORTADO'
-      );
+      const pending = await IDB.getMutationsByLocalId(record.localId);
+      for (let i = 0; i < pending.length; i++) {
+        await IDB.deleteMutation(pending[i].id);
+      }
+      await IDB.deleteProduct(record.localId);
+      emitChange('product:deleted', { id: null, localId: record.localId });
+      return { id: null, deleted: true, localOnly: true };
     }
 
     const numeric = record && record.serverId !== null && record.serverId !== undefined
@@ -1003,7 +1009,7 @@
       if (errors.some(function (mutation) { return mutation.operation === 'create'; })) {
         return {
           retryable: false,
-          message: 'La creacion no se reintenta automaticamente para evitar duplicados. Requiere revision manual (Fase 3).'
+          message: 'La creacion no se reintenta automaticamente para evitar duplicados. Requiere revision manual.'
         };
       }
       return { retryable: false, message: 'No hay operaciones seguras para reintentar.' };

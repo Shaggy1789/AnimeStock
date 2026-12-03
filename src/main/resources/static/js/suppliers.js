@@ -134,7 +134,10 @@
     if (state.catalogLoaded && !force) return;
     try {
       const results = await Promise.all([
-        Data.fetchProducts('', { limit: 1000 }),
+        Data.fetchProducts('', { limit: 1000 }).catch(function () {
+          // Sin conexion: el catalogo se arma desde IndexedDB.
+          return Data.fetchProducts('', { limit: 1000, includeLocal: true });
+        }),
         Data.fetchCategories()
       ]);
       const productsRes = results[0];

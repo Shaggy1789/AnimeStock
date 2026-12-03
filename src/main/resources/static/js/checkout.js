@@ -455,7 +455,13 @@
 
   async function searchProducts(query) {
     session.productQuery = query;
-    const result = await Data.fetchProducts(query, { limit: 8 });
+    let result;
+    try {
+      result = await Data.fetchProducts(query, { limit: 8 });
+    } catch (error) {
+      // Sin conexion: recuperar los productos desde IndexedDB.
+      result = await Data.fetchProducts(query, { limit: 8, includeLocal: true });
+    }
     session.productResults = result.content;
     session.productIndex = -1;
     renderProductResults();

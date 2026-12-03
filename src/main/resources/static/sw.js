@@ -1,4 +1,4 @@
-const NOMBRE_CACHE = "animestock-v14";
+const NOMBRE_CACHE = "animestock-v16";
 const CACHE_IMAGENES = "animestock-images-v1";
 
 // App Shell: paginas estables (sin sesion) y recursos que necesitan todas las rutas.
